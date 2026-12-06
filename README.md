@@ -1,76 +1,99 @@
 # EdgeDocs Copilot
 
-If you've trained a model in PyTorch and want to run it with ONNX Runtime, the export instructions and the Python code for loading the model live on different sites. EdgeDocs Copilot is a Jupyter notebook that searches the PyTorch, ONNX, ONNX Runtime and OpenVINO docs in one place, then asks a small local language model to answer with citations. You can expand every source and read exactly what the model was given.
+If you've trained a model in PyTorch and want to run it with ONNX Runtime, the export instructions and the Python code for loading the model live on different sites. EdgeDocs Copilot is a Jupyter notebook that searches the PyTorch, ONNX, ONNX Runtime, OpenCV and OpenVINO docs in one place, then asks a local language model to answer with citations. You can expand every source and read exactly what the model was given.
 
-It's an experiment, and it doesn't fully get there yet. In the saved run, the best search method found about two thirds of the labelled evidence in its top five results, and the model produced a checked answer for only 2 of the 7 questions that reached it. The rest of this page covers what worked, what didn't, and one answer that looked right and wasn't.
+It's still an experiment. In the latest Colab run, 6 of the 8 answerable test questions got a checked answer, none of those six was wrong, and both questions the docs can't answer were declined. The answers are short, though, and two questions still fell back to source excerpts. The notebook in this repo is the one from that run, with all its outputs saved, so you can read the results without running anything.
 
-[View the notebook with its saved outputs](./EdgeDocsCopilotRAG.ipynb) · [Run in Google Colab](https://colab.research.google.com/github/Maverick0708/EdgeDocs-Copilot-RAG-system/blob/main/EdgeDocsCopilotRAG.ipynb)
+[Open the notebook](./EdgeDocsCopilotRAG.ipynb) | [Run in Google Colab](https://colab.research.google.com/github/Maverick0708/EdgeDocs-Copilot-RAG-system/blob/main/EdgeDocsCopilotRAG.ipynb)
 
-*Built with AI coding assistants. There's more on that [at the end](#how-this-was-made).*
 
 ## A citation worth opening
 
-One of the test questions is **"Do I have to specify execution providers when creating an ONNX Runtime session?"** The notebook answered yes, and quoted the ONNX Runtime Python API page: "Since ONNX Runtime 1.10, you must explicitly specify the execution provider for your target." The quote is real. But expand the first source and read the next sentence. Running on CPU is the only time you can leave the provider unspecified.
+One of the test questions is "Do I have to specify execution providers when creating an ONNX Runtime session?" In the first run, the notebook answered yes and quoted the ONNX Runtime Python API page: "Since ONNX Runtime 1.10, you must explicitly specify the execution provider for your target." The quote is real, but the next sentence says that running on CPU is the only time you can leave the provider unspecified. The answer passed because the exception check only looked inside the quote.
 
-That answer passed validation. The retriever had found the exception, the model had been given it, and the citation pointed at the right page. What got through was the word "must" in a claim that needed a qualification. The validator does have a rule for exactly this, but it only looks at the quoted text, and the model quoted just the first sentence, so the rule never fired.
+In the second run, the model got it wrong in a new way and claimed you *can* create a session without specifying providers. That was rejected only because the model had wrapped its quote in extra quote marks. The checks confirmed that a quote existed, not that it supported the claim.
 
-## How a question moves through the notebook
+In the third run, with a 7B model, a support check and an exception check that reads the sentences around a quote, the first draft again said "you must" without the exception. It was rejected because its own quote states the exception, and the retry kept the CPU sentence and passed. The same question in the "ask your own question" cell, with reranking and question splitting on, fell back to excerpts in that run, so the result isn't stable yet.
 
-Before you ask anything, the notebook builds a local index in Qdrant from web pages or local PDF, HTML, Markdown and text files. It tries to keep code next to the text that introduces it: the semantic splitter attaches each code block or table to the sentence before it, as long as the result stays under the size limit, so "the following example" doesn't end up separated from the example.
+## How it works
 
-There are two ways to split documents, and the notebook builds both so you can compare them. Parent–child chunking searches short passages and, when one matches, hands the model the whole section around it. Semantic chunking cuts where the meaning shifts between neighbouring sentences, and it costs more to build because every sentence needs an embedding first. Re-indexing is incremental. In the update demo, a tiny three-chunk Markdown file with parent–child chunking, editing one section replaced one chunk and reused the other two. The notebook doesn't test that on the full corpus.
+Before you ask anything, the notebook builds a local Qdrant index from web pages or local PDF, HTML, Markdown and text files. Cleaning strips navigation, Doxygen markup, Markdown link syntax and the reference lists of PDF papers. Chunk sizes are counted with the embedding model's own tokenizer, so no chunk is longer than what the embedder reads. The semantic splitter keeps a code block or table with the sentence that introduces it, and keeps a sentence like "Running on CPU is the only time..." with the rule it qualifies.
 
-A name like `torch.onnx.export` is something keyword search (BM25) can match exactly. Someone asking "How do I export my model?" might never type it, which is what dense search with `BAAI/bge-small-en-v1.5` is for. You can run either one alone, combine them with reciprocal rank fusion, or have a MiniLM cross-encoder reread each candidate next to the question. By default the notebook uses dense search over semantic chunks, with reranking and question splitting (decomposition) switched off.
+There are two ways to split documents, and the notebook builds both so you can compare them. Parent-child chunking searches short passages and hands the model the whole section around a match. Semantic chunking cuts where the meaning shifts between neighbouring sentences. Re-indexing is incremental: unchanged chunks keep their IDs and aren't embedded again.
 
-The model gets up to five passages, within a budget of about 2,200 tokens. Before it sees them, a check looks at the best similarity score and at whether a short fixed list of terms (a few framework and hardware names, plus numeric precisions like INT8) appears in the evidence. If the check fails, you see the closest sources and the reason it declined. Otherwise Qwen 2.5 3B, running locally through Ollama, has to return claims, each with a source ID and an exact quote from that source. A rejected draft gets one repair attempt. After that, you get labelled excerpts instead of a made-up answer.
+Keyword search (BM25) matches a name like `torch.onnx.export` exactly, but someone asking "How do I export my model?" might never type it. That's what dense search with `BAAI/bge-small-en-v1.5` is for. You can run either one alone, combine them with reciprocal rank fusion, rerank the candidates with a MiniLM cross-encoder, or let the LLM split a question into sub-questions. The default is dense search over semantic chunks, with reranking and question splitting off.
 
-## Results from the saved CPU run
+Before the model sees anything, a gate checks two things. First, the cosine similarity between the question and the best passage has to clear a threshold. The threshold is calibrated on the indexed corpus with off-topic questions ("What is a good recipe for banana bread?"), because bge-small gives even unrelated text a fairly high score. Second, code names, dotted API names, acronyms and precisions like INT4 in the question have to appear in the sources. A capitalised name such as "Qualcomm" only blocks the answer if nothing in the corpus mentions it.
 
-Eight of the nine requested documents ended up in the index. The OpenCV tutorial returned HTTP 403, so nothing in the index could satisfy its two evidence labels, but its question still counts in the scores below. The index isn't only documentation, either. About a quarter of its chunks come from a PyTorch research paper (arXiv 1912.01703, a PDF). The extractor read the paper's title as "Sam Gross", and the paper turned up as the second keyword result for the export-and-deploy question.
+Then the model (Qwen 2.5 7B through Ollama on a GPU, 3B on CPU) returns a list of claims, each with a source ID and an exact quote. A claim is kept only if:
+- the quote is in that source (formatting differences are ignored, and near-exact quotes are replaced with the exact source text),
+- numbers and API names in the claim also appear in the quote,
+- an exception stated next to the quote is kept in the claim, and
+- an entailment model (`cross-encoder/nli-deberta-v3-small`) agrees that the quote supports the claim.
 
-The table covers the eight questions labelled answerable, using semantic chunks. Each question has evidence labels, which are a source plus a required term, such as the ONNX Runtime site and `InferenceSession`. Recall@5 is the fraction of a question's labels matched in the first five results, averaged across questions. MRR reflects how early the first match showed up. The labels are strict, so a good passage from a different page scores zero. The export question scores zero at five results with every method, partly for that reason.
+A rejected draft gets up to two repair attempts, where the model sees its draft, the problems and the closest real passages. Claims that pass are kept even if others fail. If none pass, you get labelled source excerpts instead of a made-up answer.
 
-| Search method | Recall@5 | Recall@10 | MRR | Mean search time, including reranking |
-| --- | ---: | ---: | ---: | ---: |
-| Keyword | 0.438 | 0.531 | 0.534 | 10 ms |
-| Dense | **0.656** | 0.656 | 0.604 | 71 ms |
-| Hybrid | 0.531 | 0.656 | 0.501 | 79 ms |
-| Dense + reranker | 0.469 | **0.688** | **0.656** | 6.4 s |
-| Hybrid + reranker | 0.469 | 0.594 | 0.652 | 6.2 s |
+## Results
 
-Five results is the cutoff that matters, because that's all the model sees. The reranker moved the first match closer to the top on average (MRR 0.656 against 0.604), but it took about 6 seconds a query on CPU instead of 71 milliseconds, and with only five slots it covered less of the labelled evidence than plain dense search (0.469 against 0.656). Leave out the OpenCV question and dense Recall@5 is 0.750 across the remaining seven.
+There have been three Colab runs so far, each on a different version of the notebook. The notebook in this repo is the run 3 version.
 
-Semantic chunking was the slower build: about eight minutes for 208 chunks, against just under two minutes for 243 parent–child chunks. With dense search it gained at five results (0.531 to 0.656) and tied at ten. It didn't help the other methods at five, and parent–child had the better dense MRR (0.657 against 0.604). The comparison isn't perfectly even either. Parent–child hits are matched against their whole parent section, while semantic hits are matched on the chunk alone.
+| | Run 1: original, 3B on CPU | Run 2: 3B on a T4 | Run 3: 7B on a T4 |
+| --- | --- | --- | --- |
+| Documents indexed | 8 of 9 (OpenCV tutorial returned 403) | 8 of 9 (ONNX Runtime `Versioning.md` returned 404) | 9 of 9 (two from fallback copies) |
+| Checked answers | 2 | 4 (one partial) | 6 |
+| Excerpt fallbacks | 5 | 4 | 2 |
+| Unanswerable questions declined | 2 of 2 | 2 of 2 | 2 of 2 |
+| Answerable questions wrongly declined | 1 (its document was missing) | 0 | 0 |
+| Dense Recall@5 | 0.66 | 0.50 | 0.56 |
+| Median time per generated answer | 1 to 10 min | 2.8 s | 4.2 s |
+| Index build (parent-child / semantic) | 117 s / 474 s | 15 s / 18 s | 18 s / 19 s |
 
-### What came back to the reader
+Recall@5 is the share of a question's evidence labels found in the five passages the model gets, averaged over the 8 answerable questions. With so few questions, one passage moving a few places shifts it by 12.5 points, and the labels and corpus changed between runs, so the three numbers aren't strictly comparable. In run 3, reranking left Recall@5 unchanged but moved the first relevant passage up (MRR from 0.54 to 0.65). In run 1, the gate's fixed term list still contained words from the two unanswerable test questions, so that run's 2 of 2 doesn't say much.
 
-Across the ten questions, **two answers passed the checks, five fell back to excerpts, and three stopped before generation.** Both passing answers were about ONNX Runtime sessions, including the provider example above. One of the fallbacks was the ONNX validation question. The final context held the expected evidence, but the model still couldn't produce a draft that passed. All ten questions took about 41 minutes on a Colab CPU, almost all of it generation, which came to about 5.8 minutes for each of the seven that reached the model.
+### Run 3
 
-The three abstentions were the missing OpenCV tutorial and two requests the docs don't cover: Qualcomm Hexagon INT4, and TensorRT INT8 calibration caches. All three were the right call, but all three came from the fixed term list, not from low similarity. Both unsupported questions scored above the similarity threshold (0.64 and 0.73 against 0.50), so without the term list they would have gone to the model. That list contains those questions' own terms, so it says little about how the notebook handles a gap in a question about a familiar API. There's also no human-rated accuracy score for this run, only retrieval labels and format checks.
+Every kept claim scored above 0.94 on the support check, and the check rejected nothing, including a claim whose quote was a block of code. The opset question was answered correctly ("opset version 7 and higher") from ONNX Runtime's compatibility page. The provider question is described above.
 
-### What I'd try next
+The two fallbacks:
+- Validating an exported model. The model's claim was right ("Use `torch.onnx.export()` with `verify=True` to validate the exported model"), but it was rejected three times because `torch.onnx.export` wasn't in the quote, which only described the `verify` parameter. The error didn't say which name was missing, so the model sent the same draft each time.
+- The compound export-and-deploy question. While copying a code block with long runs of alignment spaces, the model got stuck writing tab escapes (`\t\t\t...`) until the output limit, on all three attempts (94 s). The same question had worked earlier in the run through `ask()`, so the 7B model isn't stable on this prompt.
 
-The first test I'd add reuses the provider example: two adjacent sentences, and a check that the answer keeps the CPU exception. The export-and-deploy question has a different problem, because only one of its four evidence labels made it into the final context. The notebook already has an optional step that splits a question into parts and searches for each one. In the dense path, though, that step can only reorder passages the original question already found, so it can't add new evidence yet. That's where I'd start.
+Weak spots in the accepted answers:
+- Every answer had exactly one claim, which is thin for a question that asks for steps and compatibility issues.
+- The OpenCV answer restated the tutorial's goals instead of the steps, and its "not covered" note said the sources had no steps or code, although one of them had the whole pipeline. Nothing checks the model's list of what's missing.
+- The session answer cited `rt.InferenceSession`, an alias from a TensorFlow example, instead of `onnxruntime.InferenceSession`.
 
-## Rough edges
+### Earlier runs
 
-- The `gap_flagged` column in the evaluation table is true even when the model reports no gaps, because it matches the standard explanatory text. Ignore it for now.
-- Chunk size limits are soft. Long sentences or punctuation-heavy text can produce chunks well over the 350-token target, and the counts are a word-and-punctuation estimate, not the model's tokenizer.
-- Question splitting only turns on through the global `cfg.use_query_decomposition` setting. Passing it for a single call doesn't override a disabled global.
-- Dependencies aren't pinned, and the source pages can change between runs.
+In run 2, four answers fell back. Two of them were wrong answers that the checks blocked only by accident: the provider claim above, and an opset answer that misread ONNX's own release table. One accepted claim said much more than its quote. In run 1, the reranker covered less labelled evidence in the top five than plain dense search (0.47 vs 0.66) and took about 6 seconds per query on CPU. On a T4 it takes 80 to 100 ms.
+
+## Next steps
+
+- Name the missing API name or number in the error message, so a repair knows what to fix.
+- Stop retrying when the model sends the same draft again.
+- Collapse alignment spaces inside code lines before the model sees them.
+- Ask for one claim per step or condition in the question, so answers aren't limited to one claim.
+
+## Known limitations
+
+- Answers are short, and completeness isn't measured. Nothing checks whether a claim answers the question, or whether the model's "not covered" list is true.
+- The 7B model's output varies between identical runs of the same question.
+- The similarity gate alone doesn't catch near-domain gaps. Both unanswerable questions scored above the calibrated threshold and were caught by the term rules.
+- The evaluation set is small. Eight answerable questions are too few to separate methods reliably, and the labels are strict: a good passage from a different page scores zero.
+- Sources are live pages that can change or disappear between runs (ONNX Runtime's `Versioning.md` did), and dependencies aren't pinned.
+- There's no human-rated accuracy score yet. The scores come from retrieval labels and automatic answer checks.
+- Only the end-to-end evaluation saves answer traces. For a question asked with `ask()`, the attempts are in `resp.attempts`.
 
 ## Try it in Colab
 
-Open the notebook in Google Colab and run the cells in order through the definition of `ask`. The default setup installs Ollama, starts it and downloads the model, so you don't need an API key. If you only want to explore retrieval, uncomment `cfg.llm_provider = "none"` in the **LLM choice & keys** cell before running the component initialisation cell. Once the documents are indexed, try this in a new cell and expand the sources under the answer:
+Open the notebook in Google Colab on a GPU runtime and run the cells in order through the definition of `ask`. The default setup installs Ollama, starts it and downloads Qwen 2.5 7B (a few minutes on the first run), so you don't need an API key. Without a GPU the notebook switches to the 3B model, which is much slower and less reliable. If you only want to explore retrieval, uncomment `cfg.llm_provider = "none"` in the LLM choice & keys cell before running the next cell. Once the documents are indexed, try this in a new cell and expand the sources under the answer:
 
 ```python
 ask("Do I have to specify execution providers when creating an ONNX Runtime session?")
 ```
 
-It's slow on CPU. In the saved run a generated answer took between about 1 and 10 minutes. The notebook suggests a GPU runtime for faster generation, but no GPU run is recorded here.
+The "ask your own question" form has reranking and question splitting switched on. The evaluation cells write per-question scores, full answer traces (including why rejected drafts failed and each claim's support score) and a blank human-review sheet to `/content/edgedocs/results`. Colab deletes them when the session ends, so download anything you want to keep.
 
-The evaluation cells write per-question scores, full answer traces (including why rejected drafts failed) and a blank human-review sheet to `/content/edgedocs/results`. Those files aren't in this repo, and Colab deletes them when the session ends, so download anything you want to keep.
+## AI assistance
 
-## How this was made
-
-This project was created with AI assistance. AI coding assistants helped write and debug the notebook and drafted this README. The figures here come from the run saved in the notebook. There are no automated tests, and the evaluation cells in the notebook are the only checks.
+I designed the architecture and logical flow of the pipeline. Debugging the implementation was AI-assisted, and so was writing up this README from my run results.
