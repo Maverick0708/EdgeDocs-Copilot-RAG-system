@@ -96,4 +96,4 @@ The "ask your own question" form has reranking and question splitting switched o
 
 ## AI assistance
 
-I designed the architecture and logical flow of the pipeline. Debugging the implementation was AI-assisted, and so was writing up this README from my run results.
+I designed the architecture and logical flow of the pipeline. Debugging and implementation was AI-assisted, and so was writing up this README from my run results.
